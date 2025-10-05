@@ -1,0 +1,486 @@
+"""
+Shark Foraging Hotspot Model with NASA Data Integration
+--------------------------------------------------------
+Complete pipeline that:
+1. Ingests raw NASA oceanographic data (CSV format)
+2. Converts/scales data to physical units
+3. Interpolates to spatial grids
+4. Computes shark foraging hotspots from SQLite configuration
+5. Outputs GeoTIFF suitability maps
+
+NASA Data Expected Columns:
+    - longitude, latitude, year, month (optional)
+    - sst_mean, sst_std, sst_gradient (sea surface temp, °C × 100)
+    - chl_mean (chlorophyll log-scaled)
+    - ssh_mean, ssh_gradient (sea surface height, cm × 10)
+    - current_speed (m/s × 100)
+    - salinity (pss, if available)
+
+Author: Marine Ecology Lab
+"""
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+import rasterio
+from rasterio.transform import from_origin
+from scipy.interpolate import griddata
+import sqlite3
+import os
+import json
+import warnings
+warnings.filterwarnings('ignore')
+
+# ==============================
+# ---- CONFIGURATION -----
+# ==============================
+
+YEAR = 2022
+RAW_DATA_PATH = "./raw_data.csv"
+DATA_DIR = "./data"
+OUTPUT_DIR = "./output"
+DB_PATH = "./shark_model.db"
+
+# Model weights
+W_P, W_H, W_E = 0.6, 0.25, 0.15
+
+# Threshold for hotspot (0–1)
+HOTSPOT_THRESHOLD = 0.7
+
+# Grid resolution (degrees)
+GRID_RESOLUTION = 0.1  # ~10km at equator
+
+# Default salinity if not in data
+DEFAULT_SALINITY = 35.0
+
+
+# ==============================
+# --- NASA DATA PROCESSING ---
+# ==============================
+
+def convert_nasa_data(raw_csv_path):
+    """
+    Load and convert raw NASA oceanographic data to physical units.
+    
+    Returns:
+        DataFrame with corrected values
+    """
+    print("📡 Loading raw NASA data...")
+    df = pd.read_csv(raw_csv_path)
+    
+    # === Temperature conversions (from hundredths of °C) ===
+    if "sst_mean" in df.columns:
+        df["sst_celsius"] = df["sst_mean"] / 100.0
+    if "sst_std" in df.columns:
+        df["sst_std"] = df["sst_std"] / 100.0
+    
+    # === Chlorophyll-a conversion (from log-scale to mg/m³) ===
+    if "chl_mean" in df.columns:
+        df["chl_mg_m3"] = 10 ** (df["chl_mean"] * 0.001)
+        # Clip to physical range
+        df["chl_mg_m3"] = df["chl_mg_m3"].clip(0.01, 100.0)
+    
+    # === Sea Surface Height (from cm × 10 to meters) ===
+    if "ssh_mean" in df.columns:
+        df["ssh_meters"] = df["ssh_mean"] / 100.0
+    
+    # === Current speed (from cm/s to m/s) ===
+    if "current_speed" in df.columns:
+        df["current_speed_ms"] = df["current_speed"] / 100.0
+    
+    # === Salinity (if not present, use default) ===
+    if "salinity" not in df.columns:
+        print(f"⚠️  Salinity not in data, using default {DEFAULT_SALINITY} pss")
+        df["salinity"] = DEFAULT_SALINITY
+    
+    # === Clean column names ===
+    df_clean = df[[
+        "longitude", "latitude", "year",
+        "sst_celsius", "chl_mg_m3", "salinity"
+    ]].copy()
+    
+    # Add month if not present (assume annual average)
+    if "month" not in df.columns:
+        print("⚠️  No month column, treating as annual averages")
+        df_clean["month"] = 0  # 0 = annual
+    else:
+        df_clean["month"] = df["month"]
+    
+    # Remove invalid data
+    df_clean = df_clean.dropna()
+    
+    print(f"✅ Converted {len(df_clean)} valid data points")
+    print(f"   Lon range: [{df_clean['longitude'].min():.2f}, {df_clean['longitude'].max():.2f}]")
+    print(f"   Lat range: [{df_clean['latitude'].min():.2f}, {df_clean['latitude'].max():.2f}]")
+    print(f"   SST range: [{df_clean['sst_celsius'].min():.2f}, {df_clean['sst_celsius'].max():.2f}] °C")
+    print(f"   Chl range: [{df_clean['chl_mg_m3'].min():.4f}, {df_clean['chl_mg_m3'].max():.4f}] mg/m³")
+    
+    return df_clean
+
+
+def interpolate_to_grid(df, variable, lon_grid, lat_grid, method='linear'):
+    """
+    Interpolate scattered point data to regular grid.
+    
+    Args:
+        df: DataFrame with longitude, latitude, and variable columns
+        variable: Column name to interpolate
+        lon_grid, lat_grid: 2D meshgrid arrays
+        method: 'linear', 'nearest', or 'cubic'
+    
+    Returns:
+        2D array of interpolated values
+    """
+    points = df[['longitude', 'latitude']].values
+    values = df[variable].values
+    
+    # Flatten grid for interpolation
+    grid_points = np.column_stack([lon_grid.ravel(), lat_grid.ravel()])
+    
+    # Interpolate
+    grid_values = griddata(points, values, grid_points, method=method, fill_value=np.nan)
+    
+    # Reshape to grid
+    return grid_values.reshape(lon_grid.shape)
+
+
+def create_monthly_grids(df_clean, year, resolution=GRID_RESOLUTION):
+    """
+    Create monthly gridded datasets from point data.
+    
+    Returns:
+        Dictionary with monthly grids {month: {var: array}}
+    """
+    print(f"\n🗺️  Creating gridded data for {year}...")
+    
+    # Filter by year
+    df_year = df_clean[df_clean['year'] == year].copy()
+    
+    if len(df_year) == 0:
+        raise ValueError(f"No data found for year {year}")
+    
+    # Define grid extent
+    lon_min, lon_max = df_year['longitude'].min(), df_year['longitude'].max()
+    lat_min, lat_max = df_year['latitude'].min(), df_year['latitude'].max()
+    
+    # Add buffer
+    lon_min -= resolution
+    lon_max += resolution
+    lat_min -= resolution
+    lat_max += resolution
+    
+    # Create grid
+    lon_1d = np.arange(lon_min, lon_max, resolution)
+    lat_1d = np.arange(lat_min, lat_max, resolution)
+    lon_grid, lat_grid = np.meshgrid(lon_1d, lat_1d)
+    
+    # Process each month
+    monthly_data = {}
+    
+    months = df_year['month'].unique()
+    if 0 in months:  # Annual data
+        months = [0]
+    
+    for month in sorted(months):
+        print(f"  Processing month {month:02d}...")
+        
+        df_month = df_year[df_year['month'] == month]
+        
+        # Interpolate each variable
+        chl_grid = interpolate_to_grid(df_month, 'chl_mg_m3', lon_grid, lat_grid)
+        sal_grid = interpolate_to_grid(df_month, 'salinity', lon_grid, lat_grid)
+        sst_grid = interpolate_to_grid(df_month, 'sst_celsius', lon_grid, lat_grid)
+        
+        monthly_data[month] = {
+            'chlorophyll': chl_grid,
+            'salinity': sal_grid,
+            'temperature': sst_grid,
+            'lon_grid': lon_grid,
+            'lat_grid': lat_grid
+        }
+    
+    return monthly_data
+
+
+# ==============================
+# ----- DATABASE FUNCTIONS -----
+# ==============================
+
+def init_database(db_path=DB_PATH):
+    """Initialize SQLite database with schema."""
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+    
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS sharks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            species TEXT UNIQUE NOT NULL,
+            depth_min REAL NOT NULL,
+            depth_max REAL NOT NULL,
+            preferred_salinity REAL NOT NULL,
+            salinity_tolerance REAL NOT NULL,
+            active INTEGER DEFAULT 1
+        )
+    """)
+    
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS prey (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            type TEXT UNIQUE NOT NULL,
+            mu_sal REAL NOT NULL,
+            sigma_sal REAL NOT NULL,
+            k_chl REAL NOT NULL,
+            depth_min REAL NOT NULL,
+            depth_max REAL NOT NULL,
+            season TEXT,
+            active INTEGER DEFAULT 1
+        )
+    """)
+    
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS shark_prey_weights (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            shark_species TEXT NOT NULL,
+            prey_type TEXT NOT NULL,
+            weight REAL NOT NULL,
+            FOREIGN KEY (shark_species) REFERENCES sharks(species),
+            FOREIGN KEY (prey_type) REFERENCES prey(type),
+            UNIQUE(shark_species, prey_type)
+        )
+    """)
+    
+    conn.commit()
+    return conn
+
+
+def populate_sample_data(conn):
+    """Populate database with sample data."""
+    cursor = conn.cursor()
+    
+    sharks_data = [
+        ("Carcharhinus acronotus", 18, 64, 35.5, 0.8, 1),
+        ("Sphyrna tiburo", 0, 12, 34.5, 0.5, 1),
+        ("Carcharhinus leucas", 0, 30, 35.0, 1.0, 1)
+    ]
+    cursor.executemany("""
+        INSERT OR IGNORE INTO sharks 
+        (species, depth_min, depth_max, preferred_salinity, salinity_tolerance, active)
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, sharks_data)
+    
+    prey_data = [
+        ("BonyFish", 35.0, 0.7, 0.5, 0, 300, json.dumps([3, 4, 5]), 1),
+        ("Crustaceans", 34.5, 0.5, 0.4, 0, 200, json.dumps(list(range(1,13))), 1),
+        ("Cephalopods", 36.0, 0.8, 0.7, 10, 300, json.dumps([12,1,2]), 1),
+        ("Molluscs", 34.5, 0.5, 0.3, 0, 100, json.dumps([12,1,2]), 1),
+        ("Seagrass", 34.0, 0.2, 0.1, 0, 10, json.dumps([]), 1)
+    ]
+    cursor.executemany("""
+        INSERT OR IGNORE INTO prey 
+        (type, mu_sal, sigma_sal, k_chl, depth_min, depth_max, season, active)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, prey_data)
+    
+    relationships = [
+        ("Carcharhinus acronotus", "BonyFish", 1.0),
+        ("Sphyrna tiburo", "Crustaceans", 0.5),
+        ("Sphyrna tiburo", "Molluscs", 0.2),
+        ("Sphyrna tiburo", "Seagrass", 0.3),
+        ("Carcharhinus leucas", "BonyFish", 0.7),
+        ("Carcharhinus leucas", "Crustaceans", 0.3)
+    ]
+    cursor.executemany("""
+        INSERT OR IGNORE INTO shark_prey_weights 
+        (shark_species, prey_type, weight)
+        VALUES (?, ?, ?)
+    """, relationships)
+    
+    conn.commit()
+    print("✅ Sample database populated")
+
+
+def load_sharks(conn):
+    """Load active sharks from database."""
+    return pd.read_sql_query("SELECT * FROM sharks WHERE active = 1", conn)
+
+
+def load_prey(conn):
+    """Load active prey from database."""
+    df = pd.read_sql_query("SELECT * FROM prey WHERE active = 1", conn)
+    df['season'] = df['season'].apply(lambda x: json.loads(x) if x else [])
+    return df
+
+
+def load_prey_weights(conn):
+    """Load shark-prey relationships."""
+    df = pd.read_sql_query("SELECT shark_species, prey_type, weight FROM shark_prey_weights", conn)
+    weights = {}
+    for _, row in df.iterrows():
+        if row['shark_species'] not in weights:
+            weights[row['shark_species']] = {}
+        weights[row['shark_species']][row['prey_type']] = row['weight']
+    return weights
+
+
+# ==============================
+# ------- CORE FUNCTIONS -------
+# ==============================
+
+def gaussian(x, mu, sigma):
+    """Gaussian membership function."""
+    return np.exp(-((x - mu)**2) / (2 * sigma**2))
+
+
+def f_chl(chl, k):
+    """Michaelis-Menten chlorophyll function."""
+    return chl / (chl + k)
+
+
+def f_depth(depth, dmin, dmax):
+    """Depth suitability with Gaussian."""
+    mid = (dmin + dmax) / 2
+    sigma = max((dmax - dmin) / 2, 1)  # Avoid zero sigma
+    return gaussian(depth, mid, sigma)
+
+
+def normalize(array):
+    """Normalize to [0, 1]."""
+    a = np.nanmin(array)
+    b = np.nanmax(array)
+    if np.isclose(b - a, 0):
+        return np.ones_like(array) * 0.5
+    return (array - a) / (b - a + 1e-9)
+
+
+# ==============================
+# ------- MAIN PIPELINE -------
+# ==============================
+
+def compute_hotspots_from_raw(raw_csv_path=RAW_DATA_PATH, year=YEAR, db_path=DB_PATH):
+    """
+    Complete pipeline: Raw NASA data → Suitability maps
+    """
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    
+    # === STEP 1: Convert NASA data ===
+    df_clean = convert_nasa_data(raw_csv_path)
+    
+    # === STEP 2: Create monthly grids ===
+    monthly_data = create_monthly_grids(df_clean, year)
+    
+    # === STEP 3: Load configuration from database ===
+    conn = sqlite3.connect(db_path)
+    sharks = load_sharks(conn)
+    preys = load_prey(conn)
+    prey_weights = load_prey_weights(conn)
+    conn.close()
+    
+    print(f"\n🦈 Loaded {len(sharks)} shark species, {len(preys)} prey types")
+    
+    # === STEP 4: Create synthetic bathymetry (if not available) ===
+    # Use first month's grid as template
+    first_month = list(monthly_data.keys())[0]
+    lon_grid = monthly_data[first_month]['lon_grid']
+    lat_grid = monthly_data[first_month]['lat_grid']
+    
+    # Simple depth model: deeper offshore (for Gulf of Mexico)
+    # You should replace this with actual bathymetry data
+    depth = np.ones_like(lon_grid) * 50  # 50m default shallow shelf
+    print("⚠️  Using synthetic bathymetry (50m uniform). Replace with real data!")
+    
+    # Setup geotransform
+    lon_res = lon_grid[0, 1] - lon_grid[0, 0]
+    lat_res = lat_grid[1, 0] - lat_grid[0, 0]
+    transform = from_origin(lon_grid.min(), lat_grid.max(), lon_res, abs(lat_res))
+    
+    # === STEP 5: Process each month ===
+    for month, data in monthly_data.items():
+        month_label = month if month > 0 else "annual"
+        print(f"\n🌊 Processing {year}-{month_label}...")
+        
+        chl = data['chlorophyll']
+        sal = data['salinity']
+        
+        for _, shark in sharks.iterrows():
+            sname = shark['species']
+            print(f"  Computing {sname}...")
+            
+            # --- Prey availability ---
+            P = np.zeros_like(chl)
+            
+            for _, prey in preys.iterrows():
+                ptype = prey['type']
+                
+                if ptype not in prey_weights.get(sname, {}):
+                    continue
+                
+                # Check seasonality
+                if month > 0 and len(prey['season']) > 0 and month not in prey['season']:
+                    continue
+                
+                weight = prey_weights[sname][ptype]
+                
+                f_sal = gaussian(sal, prey['mu_sal'], prey['sigma_sal'])
+                fchl = f_chl(chl, prey['k_chl'])
+                fdep = f_depth(depth, prey['depth_min'], prey['depth_max'])
+                
+                prey_density = f_sal * fchl * fdep
+                P += weight * prey_density
+            
+            P = normalize(P)
+            
+            # --- Habitat suitability ---
+            H = f_depth(depth, shark['depth_min'], shark['depth_max'])
+            H = normalize(H)
+            
+            # --- Environmental match ---
+            E = gaussian(sal, shark['preferred_salinity'], shark['salinity_tolerance']) * f_chl(chl, 0.5)
+            E = normalize(E)
+            
+            # --- Combined suitability ---
+            S = W_P * P + W_H * H + W_E * E
+            S = normalize(S)
+            
+            # --- Save GeoTIFF ---
+            safe_name = sname.replace(' ', '_').replace('.', '')
+            month_str = f"{month:02d}" if month > 0 else "annual"
+            outpath = f"{OUTPUT_DIR}/{safe_name}_{year}_{month_str}.tif"
+            
+            with rasterio.open(
+                outpath, "w",
+                driver="GTiff",
+                height=S.shape[0],
+                width=S.shape[1],
+                count=1,
+                dtype=S.dtype,
+                crs="EPSG:4326",
+                transform=transform,
+            ) as dst:
+                dst.write(S, 1)
+            
+            print(f"    ✅ Saved: {outpath}")
+    
+    print("\n🎉 Pipeline complete! Hotspot maps saved to:", OUTPUT_DIR)
+
+
+# ==============================
+# --------- EXECUTION ----------
+# ==============================
+
+if __name__ == "__main__":
+    # Initialize database if needed
+    if not os.path.exists(DB_PATH):
+        print("Initializing database...")
+        conn = init_database(DB_PATH)
+        populate_sample_data(conn)
+        conn.close()
+    
+    # Run complete pipeline
+    if os.path.exists(RAW_DATA_PATH):
+        compute_hotspots_from_raw(RAW_DATA_PATH, YEAR, DB_PATH)
+    else:
+        print(f"❌ Raw data file not found: {RAW_DATA_PATH}")
+        print("Please provide NASA CSV data with columns:")
+        print("  - longitude, latitude, year, month (optional)")
+        print("  - sst_mean, chl_mean, salinity")
+        print("  - See header for full format specification")
